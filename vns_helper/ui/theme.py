@@ -109,6 +109,16 @@ LOG_TAG_COLORS: dict[str, dict[str, str]] = {
     "prefix_hold": {"foreground": "#FDE68A", "background": "#451A03"},
 }
 
+# Quiz Solver session summary status badge styles: status_key -> (label, text_color, bg_color)
+STATUS_BADGES: dict[str, tuple[str, str, str]] = {
+    "submitted": ("Completed", "#4ADE80", "#12281D"),
+    "ready_for_manual_submit": ("Manual Review", "#60A5FA", "#16243D"),
+    "hold_unanswered": ("[HOLD]", "#FBBF24", "#2A1F10"),
+    "error": ("Error", "#F87171", "#2B1417"),
+    "skipped": ("Skipped", "#8B949E", "#1E242E"),
+    "already_reviewed": ("Reviewed", "#5EEAD4", "#12292A"),
+}
+
 # Lecture Exporter review decision pill styles: key -> (label, text_color, bg_color)
 EXPORTER_DECISION_BADGES: dict[str, tuple[str, str, str]] = {
     "keep": ("Keep", "#4ADE80", "#12281D"),
