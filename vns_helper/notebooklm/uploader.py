@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 import time
+from urllib.parse import urlparse
 
 from playwright.async_api import Browser, Error as PlaywrightError, Locator, Page
 
@@ -16,6 +17,7 @@ from vns_helper.notebooklm.selectors import (
     CHAT_SUBMIT_CSS_SELECTORS,
     CREATE_NOTEBOOK_CSS_SELECTORS,
     CREATE_NOTEBOOK_TEXT_PATTERNS,
+    DIALOG_CONTAINER_SELECTOR,
     FILE_INPUT_SELECTOR,
     GOOGLE_AUTH_FORM_SELECTORS,
     GOOGLE_AUTH_URL_MARKERS,
@@ -23,8 +25,11 @@ from vns_helper.notebooklm.selectors import (
     MODAL_CLOSE_CSS_SELECTORS,
     NOTEBOOK_TITLE_CSS_SELECTORS,
     NOTEBOOKLM_HOME_URL,
+    NOTEBOOKLM_HOSTS,
     SOURCE_ERROR_SELECTORS,
     UPLOAD_FILES_CSS_SELECTORS,
+    UPLOAD_FILES_STRICT_CSS_SELECTORS,
+    UPLOAD_FILES_STRICT_TEXT_PATTERNS,
     UPLOAD_FILES_TEXT_PATTERNS,
 )
 from vns_helper.runtime import cancellable_sleep, check_cancelled, emit_log, emit_status
@@ -37,6 +42,36 @@ def is_google_auth_url(url: str) -> bool:
     """Return True if URL indicates a Google Sign-In redirect."""
     lower = (url or "").lower()
     return any(marker in lower for marker in GOOGLE_AUTH_URL_MARKERS)
+
+
+def is_notebooklm_host(url: str) -> bool:
+    """Return True if `url` belongs to NotebookLM / Gemini Notebook (`notebooklm.google.com` or `notebook.google.com`)."""
+    lower = (url or "").lower()
+    return any(host in lower for host in NOTEBOOKLM_HOSTS)
+
+
+def is_ready_notebook_url(url: str) -> bool:
+    """Return True when `url` points to a created `/notebook/<id>` (excluding transient `/notebook/creating`)."""
+    parsed = urlparse((url or "").strip())
+    path = parsed.path.rstrip("/")
+    lower_path = path.lower()
+    marker = "/notebook/"
+    idx = lower_path.find(marker)
+    if idx == -1:
+        return False
+    notebook_id = lower_path[idx + len(marker) :].split("/", 1)[0].strip()
+    return bool(notebook_id) and notebook_id not in ("creating", "new")
+
+
+def canonicalize_notebook_url(url: str) -> str:
+    """Strip transient query params like `?addSource=true` from a created notebook URL."""
+    raw = (url or "").strip()
+    if not raw:
+        return raw
+    parsed = urlparse(raw)
+    if not parsed.scheme or not parsed.netloc:
+        return raw
+    return f"{parsed.scheme}://{parsed.netloc}{parsed.path.rstrip('/')}"
 
 
 async def _is_on_google_auth_page(page: Page) -> bool:
@@ -53,14 +88,15 @@ async def _is_on_google_auth_page(page: Page) -> bool:
 
 
 async def _find_visible_control(
-    page: Page,
+    root: Page | Locator,
     *,
     css_selectors: tuple[str, ...] = (),
     text_patterns: tuple[str, ...] = (),
+    allow_text_fallback: bool = True,
 ) -> Locator | None:
     """Find the first visible clickable/input element using CSS selectors, ARIA roles, and text."""
     for sel in css_selectors:
-        loc = await first_visible(page.locator(sel))
+        loc = await first_visible(root.locator(sel))
         if loc is not None:
             return loc
 
@@ -68,22 +104,140 @@ async def _find_visible_control(
         for role in ("button", "link", "menuitem"):
             try:
                 candidate = await first_visible(
-                    page.get_by_role(role, name=text, exact=False)
+                    root.get_by_role(role, name=text, exact=False)
                 )
                 if candidate is not None:
                     return candidate
             except PlaywrightError:
                 continue
 
-    for text in text_patterns:
-        try:
-            candidate = await first_visible(page.get_by_text(text, exact=False))
-            if candidate is not None:
-                return candidate
-        except PlaywrightError:
-            continue
+    if allow_text_fallback:
+        for text in text_patterns:
+            try:
+                candidate = await first_visible(root.get_by_text(text, exact=False))
+                if candidate is not None:
+                    return candidate
+            except PlaywrightError:
+                continue
 
     return None
+
+
+async def _describe_locator(loc: Locator) -> str:
+    """Return a concise element summary for diagnostic logs."""
+    try:
+        info = await loc.evaluate(
+            """el => ({
+                tag: (el.tagName || '').toLowerCase(),
+                aria: el.getAttribute('aria-label') || '',
+                text: (el.innerText || el.textContent || '').trim().slice(0, 60),
+            })"""
+        )
+        parts = [f"<{info.get('tag', '?')}>"]
+        if info.get("aria"):
+            parts.append(f"aria-label={info['aria']!r}")
+        if info.get("text"):
+            parts.append(f"text={info['text']!r}")
+        return " ".join(parts)
+    except Exception:
+        return "<element>"
+
+
+async def _get_active_dialog(page: Page) -> Locator | None:
+    """Return the topmost visible NotebookLM modal dialog, if any."""
+    try:
+        dialogs = page.locator(DIALOG_CONTAINER_SELECTOR)
+        count = await dialogs.count()
+        for idx in range(count - 1, -1, -1):
+            candidate = dialogs.nth(idx)
+            try:
+                if await candidate.is_visible():
+                    return candidate
+            except PlaywrightError:
+                continue
+    except PlaywrightError:
+        pass
+    return None
+
+
+async def _has_file_input(root: Page | Locator) -> bool:
+    """Return True if at least one `input[type='file']` element is attached under `root`."""
+    try:
+        return await root.locator(FILE_INPUT_SELECTOR).count() > 0
+    except PlaywrightError:
+        return False
+
+
+async def _find_upload_trigger(page: Page) -> tuple[Locator | None, bool]:
+    """Find an upload trigger control, preferring elements inside an active modal dialog.
+
+    Outside a detected dialog, only strict upload-specific selectors/phrases are used so
+    unrelated Studio buttons (e.g. 'Відеоогляд') or chat suggestion chips are never clicked.
+    Returns ``(locator, in_dialog)``.
+    """
+    dialog = await _get_active_dialog(page)
+    if dialog is not None:
+        in_dialog_btn = await _find_visible_control(
+            dialog,
+            css_selectors=UPLOAD_FILES_CSS_SELECTORS,
+            text_patterns=UPLOAD_FILES_TEXT_PATTERNS,
+            allow_text_fallback=False,
+        )
+        if in_dialog_btn is not None:
+            return in_dialog_btn, True
+
+        # Inside the Add Sources modal, "choose file" / "виберіть файл" is sometimes a styled
+        # <span> rather than a <button>; allow text fallback only for strict upload phrases.
+        in_dialog_text = await _find_visible_control(
+            dialog,
+            text_patterns=UPLOAD_FILES_STRICT_TEXT_PATTERNS,
+            allow_text_fallback=True,
+        )
+        if in_dialog_text is not None:
+            return in_dialog_text, True
+
+    # Also check Angular CDK overlay panes (used by custom modals without `role="dialog"`).
+    try:
+        overlays = page.locator(".cdk-overlay-pane:visible")
+        overlay_count = await overlays.count()
+        for idx in range(overlay_count - 1, -1, -1):
+            overlay = overlays.nth(idx)
+            if not await overlay.is_visible():
+                continue
+            overlay_btn = await _find_visible_control(
+                overlay,
+                css_selectors=UPLOAD_FILES_STRICT_CSS_SELECTORS,
+                text_patterns=UPLOAD_FILES_STRICT_TEXT_PATTERNS,
+                allow_text_fallback=True,
+            )
+            if overlay_btn is not None:
+                return overlay_btn, True
+    except PlaywrightError:
+        pass
+
+    page_btn = await _find_visible_control(
+        page,
+        css_selectors=UPLOAD_FILES_STRICT_CSS_SELECTORS,
+        text_patterns=UPLOAD_FILES_STRICT_TEXT_PATTERNS,
+        allow_text_fallback=False,
+    )
+    if page_btn is not None:
+        return page_btn, False
+
+    return None, False
+
+
+async def _is_upload_ui_ready(page: Page) -> bool:
+    """Return True when upload trigger controls or an active dialog's file input are available."""
+    upload_btn, _ = await _find_upload_trigger(page)
+    if upload_btn is not None:
+        return True
+    dialog = await _get_active_dialog(page)
+    if dialog is not None and (
+        await _has_file_input(dialog) or await _has_file_input(page)
+    ):
+        return True
+    return False
 
 
 async def _ensure_google_authenticated(
@@ -102,7 +256,7 @@ async def _ensure_google_authenticated(
         await cancellable_sleep(1.5)
         if (
             not await _is_on_google_auth_page(page)
-            and "notebooklm.google.com" not in (page.url or "").lower()
+            and not is_notebooklm_host(page.url or "")
         ):
             try:
                 await page.goto(
@@ -113,15 +267,55 @@ async def _ensure_google_authenticated(
                 pass
 
 
-async def _wait_for_notebook_url(page: Page, timeout_sec: float = 15.0) -> bool:
-    """Wait until `page.url` transitions into a `/notebook/<id>` view."""
+async def _wait_for_notebook_url(page: Page, timeout_sec: float = 20.0) -> bool:
+    """Wait until `page.url` transitions into a created `/notebook/<id>` view (past `/notebook/creating`)."""
     deadline = time.monotonic() + timeout_sec
     while time.monotonic() < deadline:
         check_cancelled()
-        if "/notebook/" in (page.url or "").lower():
+        if is_ready_notebook_url(page.url or ""):
             return True
         await cancellable_sleep(0.4)
-    return "/notebook/" in (page.url or "").lower()
+    return is_ready_notebook_url(page.url or "")
+
+
+async def _wait_for_notebook_ready(
+    page: Page,
+    *,
+    creating_new: bool,
+    timeout_sec: float = 15.0,
+    auto_dialog_grace_sec: float = 1.5,
+) -> bool:
+    """Wait for the NotebookLM workspace (or auto-opened Add Sources dialog) to finish rendering.
+
+    NotebookLM is an Angular SPA: `page.url` switches to `/notebook/<id>` before the workspace
+    toolbar or auto-opened Add Sources modal actually mounts in the DOM.
+    """
+    deadline = time.monotonic() + max(1.0, timeout_sec)
+    add_btn_first_seen: float | None = None
+
+    while time.monotonic() < deadline:
+        check_cancelled()
+        if await _is_upload_ui_ready(page):
+            return True
+
+        add_btn = await _find_visible_control(
+            page,
+            css_selectors=ADD_SOURCES_CSS_SELECTORS,
+            text_patterns=ADD_SOURCES_TEXT_PATTERNS,
+            allow_text_fallback=False,
+        )
+        if add_btn is not None:
+            if not creating_new:
+                return True
+            now = time.monotonic()
+            if add_btn_first_seen is None:
+                add_btn_first_seen = now
+            elif now - add_btn_first_seen >= auto_dialog_grace_sec:
+                return True
+
+        await cancellable_sleep(0.35)
+
+    return await _is_upload_ui_ready(page) or await _has_file_input(page)
 
 
 async def _rename_notebook_title(page: Page, notebook_title: str) -> bool:
@@ -168,43 +362,77 @@ async def _close_dialog_if_open(page: Page) -> None:
         except PlaywrightError:
             pass
     try:
-        if (
-            await page.locator(
-                "mat-dialog-container:visible, [role='dialog']:visible"
-            ).count()
-            > 0
-        ):
+        if await page.locator(DIALOG_CONTAINER_SELECTOR).count() > 0:
             await page.keyboard.press("Escape")
             await cancellable_sleep(0.5)
     except PlaywrightError:
         pass
 
 
-async def _ensure_add_sources_dialog_open(page: Page) -> bool:
-    """Open the Add Sources modal if upload controls are not already visible."""
-    upload_btn = await _find_visible_control(
-        page,
-        css_selectors=UPLOAD_FILES_CSS_SELECTORS,
-        text_patterns=UPLOAD_FILES_TEXT_PATTERNS,
-    )
-    if upload_btn is not None:
-        return True
+async def _ensure_add_sources_dialog_open(
+    page: Page,
+    *,
+    timeout_sec: float = 12.0,
+) -> bool:
+    """Wait for or open the Add Sources modal until upload controls are ready."""
+    deadline = time.monotonic() + max(1.0, timeout_sec)
+    click_attempts = 0
+    max_click_attempts = 2
+    last_click_time = 0.0
 
-    add_btn = await _find_visible_control(
-        page,
-        css_selectors=ADD_SOURCES_CSS_SELECTORS,
-        text_patterns=ADD_SOURCES_TEXT_PATTERNS,
-    )
-    if add_btn is None:
-        return False
+    while time.monotonic() < deadline:
+        check_cancelled()
+        if await _is_upload_ui_ready(page):
+            return True
 
-    try:
-        await add_btn.click(timeout=5_000)
-        await cancellable_sleep(1.0)
-        return True
-    except PlaywrightError as exc:
-        emit_log(f"[WARN] Could not click 'Add sources': {exc}")
-        return False
+        now = time.monotonic()
+        if (
+            click_attempts < max_click_attempts
+            and (click_attempts == 0 or now - last_click_time >= 2.5)
+            and await _get_active_dialog(page) is None
+        ):
+            add_btn = await _find_visible_control(
+                page,
+                css_selectors=ADD_SOURCES_CSS_SELECTORS,
+                text_patterns=ADD_SOURCES_TEXT_PATTERNS,
+                allow_text_fallback=False,
+            )
+            if add_btn is not None:
+                click_attempts += 1
+                last_click_time = time.monotonic()
+                try:
+                    await add_btn.click(timeout=5_000)
+                except PlaywrightError as exc:
+                    emit_log(f"[WARN] Could not click 'Add sources': {exc}")
+                    # An auto-opening Add Sources dialog may have just covered the button;
+                    # re-check readiness immediately before retrying.
+                    await cancellable_sleep(0.35)
+                    continue
+
+                post_click_deadline = min(deadline, time.monotonic() + 4.0)
+                while time.monotonic() < post_click_deadline:
+                    check_cancelled()
+                    if await _is_upload_ui_ready(page):
+                        return True
+                    await cancellable_sleep(0.35)
+                continue
+
+        await cancellable_sleep(0.4)
+
+    return await _is_upload_ui_ready(page) or await _has_file_input(page)
+
+
+async def _click_for_file_chooser(
+    page: Page,
+    trigger: Locator,
+    str_paths: list[str],
+) -> bool:
+    """Click `trigger` inside `expect_file_chooser` and attach `str_paths`."""
+    async with page.expect_file_chooser(timeout=8_000) as fc_info:
+        await trigger.click(timeout=5_000)
+    file_chooser = await fc_info.value
+    await file_chooser.set_files(str_paths)
+    return True
 
 
 async def _trigger_file_upload(page: Page, batch_paths: list[Path]) -> bool:
@@ -212,35 +440,52 @@ async def _trigger_file_upload(page: Page, batch_paths: list[Path]) -> bool:
     str_paths = [str(p.resolve()) for p in batch_paths]
 
     # Method 1: Click the Upload Sources control inside `expect_file_chooser`.
-    upload_btn = await _find_visible_control(
-        page,
-        css_selectors=UPLOAD_FILES_CSS_SELECTORS,
-        text_patterns=UPLOAD_FILES_TEXT_PATTERNS,
-    )
+    upload_btn, in_dialog = await _find_upload_trigger(page)
     if upload_btn is not None:
         try:
-            async with page.expect_file_chooser(timeout=8_000) as fc_info:
-                await upload_btn.click(timeout=5_000)
-            file_chooser = await fc_info.value
-            await file_chooser.set_files(str_paths)
-            return True
+            return await _click_for_file_chooser(page, upload_btn, str_paths)
         except PlaywrightError as exc:
+            desc = await _describe_locator(upload_btn)
             emit_log(
-                f"[INFO] File chooser did not open on upload click ({exc}); "
-                "trying direct input[type='file'] fallback..."
+                f"[INFO] File chooser did not open on upload click ({desc}: {exc}); "
+                "trying modal/file-input fallback..."
             )
+            # On an empty notebook, clicking an outer upload button may open the
+            # Add Sources modal instead of the OS file picker. If a dialog just opened, click
+            # the upload trigger inside that dialog before falling back to `input[type='file']`.
+            if not in_dialog:
+                dialog_deadline = time.monotonic() + 3.0
+                while time.monotonic() < dialog_deadline:
+                    check_cancelled()
+                    dialog_btn, btn_in_dialog = await _find_upload_trigger(page)
+                    if dialog_btn is not None and btn_in_dialog:
+                        try:
+                            return await _click_for_file_chooser(
+                                page, dialog_btn, str_paths
+                            )
+                        except PlaywrightError as inner_exc:
+                            inner_desc = await _describe_locator(dialog_btn)
+                            emit_log(
+                                f"[INFO] File chooser did not open on dialog upload click ({inner_desc}: {inner_exc}); "
+                                "trying direct input[type='file'] fallback..."
+                            )
+                            break
+                    await cancellable_sleep(0.3)
 
-    # Method 2: Direct hidden/visible `input[type='file']` fallback.
-    try:
-        file_inputs = page.locator(FILE_INPUT_SELECTOR)
-        count = await file_inputs.count()
-        if count > 0:
-            # Prefer the last file input (usually attached inside the active modal overlay).
-            target_input = file_inputs.nth(count - 1)
-            await target_input.set_input_files(str_paths)
-            return True
-    except PlaywrightError as exc:
-        emit_log(f"[WARN] Direct input[type='file'] upload fallback failed: {exc}")
+    # Method 2: Direct hidden/visible `input[type='file']` fallback (prefer active dialog).
+    dialog = await _get_active_dialog(page)
+    search_roots: list[Page | Locator] = [dialog, page] if dialog is not None else [page]
+    for root in search_roots:
+        try:
+            file_inputs = root.locator(FILE_INPUT_SELECTOR)
+            count = await file_inputs.count()
+            if count > 0:
+                # Prefer the last file input (usually attached inside the active modal overlay).
+                target_input = file_inputs.nth(count - 1)
+                await target_input.set_input_files(str_paths)
+                return True
+        except PlaywrightError as exc:
+            emit_log(f"[WARN] Direct input[type='file'] upload fallback failed: {exc}")
 
     return False
 
@@ -444,7 +689,7 @@ async def upload_sources_to_notebooklm(
         created = False
         while not created:
             check_cancelled()
-            if "/notebook/" in (page.url or "").lower():
+            if is_ready_notebook_url(page.url or ""):
                 created = True
                 break
 
@@ -456,7 +701,7 @@ async def upload_sources_to_notebooklm(
             if create_btn is not None:
                 try:
                     await create_btn.click(timeout=6_000)
-                    if await _wait_for_notebook_url(page, timeout_sec=15.0):
+                    if await _wait_for_notebook_url(page, timeout_sec=20.0):
                         created = True
                         break
                 except PlaywrightError as exc:
@@ -469,19 +714,35 @@ async def upload_sources_to_notebooklm(
                 f"Local course folder: {course_dir.resolve()}"
             )
             await _ensure_google_authenticated(page, NOTEBOOKLM_HOME_URL, on_hold)
-            if "/notebook/" in (page.url or "").lower():
+            if is_ready_notebook_url(page.url or ""):
                 created = True
                 break
     else:
         await _wait_for_notebook_url(page, timeout_sec=12.0)
 
-    notebook_url = page.url or existing_notebook_url or NOTEBOOKLM_HOME_URL
+    raw_notebook_url = page.url or existing_notebook_url or NOTEBOOKLM_HOME_URL
+    notebook_url = (
+        canonicalize_notebook_url(raw_notebook_url)
+        if is_ready_notebook_url(raw_notebook_url)
+        else raw_notebook_url
+    )
     emit_log(f"[DONE] Active NotebookLM URL: {notebook_url}")
     if on_notebook_ready is not None:
         on_notebook_ready(notebook_url)
 
-    # Try setting title right away if the Add Sources modal isn't blocking it.
-    if creating_new and notebook_title.strip():
+    # Wait for NotebookLM's Angular workspace / auto-opened Add Sources modal to finish mounting
+    # after the `/notebook/<id>` URL transition (otherwise batch 1 races an empty loading DOM).
+    emit_status("Waiting for NotebookLM workspace to finish loading...")
+    await _wait_for_notebook_ready(page, creating_new=creating_new, timeout_sec=15.0)
+
+    # Try setting title right away only when no Add Sources dialog is open/blocking the header
+    # (otherwise clicking the title behind the modal backdrop can dismiss or time out on the dialog).
+    if (
+        creating_new
+        and notebook_title.strip()
+        and await _get_active_dialog(page) is None
+        and not await _is_upload_ui_ready(page)
+    ):
         await _rename_notebook_title(page, notebook_title)
 
     # 3. Upload files in batches.
@@ -541,8 +802,8 @@ async def upload_sources_to_notebooklm(
         await _rename_notebook_title(page, notebook_title)
 
     # Refresh captured URL in case NotebookLM canonicalized it.
-    if "/notebook/" in (page.url or "").lower():
-        notebook_url = page.url
+    if is_ready_notebook_url(page.url or ""):
+        notebook_url = canonicalize_notebook_url(page.url)
         if on_notebook_ready is not None:
             on_notebook_ready(notebook_url)
 

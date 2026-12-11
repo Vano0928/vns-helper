@@ -20,7 +20,7 @@ class PromptPreset:
 PROMPT_PRESETS: tuple[PromptPreset, ...] = (
     PromptPreset(
         key="roadmap",
-        label="Exam Study Roadmap",
+        label="План підготовки до іспиту",
         uk_template=(
             "На основі всіх завантажених лекційних матеріалів побудуй структуровану "
             "мастер-карту всіх тем курсу.\n"
@@ -43,7 +43,7 @@ PROMPT_PRESETS: tuple[PromptPreset, ...] = (
     ),
     PromptPreset(
         key="cheatsheet",
-        label="High-Yield Exam Cheat Sheet",
+        label="Конспект-шпаргалка",
         uk_template=(
             "Створи стислий, структурований екзаменаційний конспект-шпаргалку по всіх темах курсу, "
             "суворо спираючись на завантажені джерела.\n"
@@ -65,7 +65,7 @@ PROMPT_PRESETS: tuple[PromptPreset, ...] = (
     ),
     PromptPreset(
         key="selftest",
-        label="Exam Self-Test Generator",
+        label="Тест для самоперевірки",
         uk_template=(
             "Згенеруй діагностичний екзаменаційний тест для самоперевірки за всіма завантаженими "
             "матеріалами курсу, згрупований за темами.\n"
@@ -85,13 +85,13 @@ PROMPT_PRESETS: tuple[PromptPreset, ...] = (
     ),
     PromptPreset(
         key="custom",
-        label="Custom",
+        label="Власний промпт",
         uk_template="",
         en_template="",
     ),
     PromptPreset(
         key="none",
-        label="None (upload only)",
+        label="Без промпту (лише завантаження)",
         uk_template="",
         en_template="",
     ),

@@ -10,14 +10,18 @@ import unittest
 import zipfile
 
 from main import parse_args
+from playwright.async_api import Error as PlaywrightError
 from vns_helper.ai.course_classifier import reconcile_classification_result
+from vns_helper.browser.cdp import get_with_tls_fallback, is_tls_certificate_error
 from vns_helper.config import SolverConfig, load_env_settings, save_env_settings
 from vns_helper.exporter.converter import extract_pptx_to_markdown
 from vns_helper.exporter.downloader import (
     TOPIC_OUTLINE_FILENAME,
     deduplicate_filename,
     detect_file_extension,
+    download_and_prepare_selected,
     extract_resource_binary_url,
+    fetch_authenticated_resource_bytes,
     generate_topic_outline_markdown,
     load_course_manifest,
     manifest_has_uploaded,
@@ -32,9 +36,15 @@ from vns_helper.exporter.models import (
     CourseOutline,
     CourseResource,
     CourseSection,
+    ExportCandidateItem,
     ManifestEntry,
 )
-from vns_helper.exporter.prompts import resolve_starter_prompt
+from vns_helper.exporter.prompts import (
+    PRESET_LABELS,
+    get_preset_key_from_label,
+    get_preset_label,
+    resolve_starter_prompt,
+)
 from vns_helper.exporter.scraper import (
     clean_course_title,
     detect_course_language,
@@ -586,6 +596,20 @@ class TestConfigPromptsAndCLI(unittest.TestCase):
         self.assertIsNone(resolve_starter_prompt("none", language="uk"))
         self.assertEqual(resolve_starter_prompt("custom", custom_text="  Hi  "), "Hi")
 
+    def test_prompt_preset_labels_are_ukrainian_and_roundtrip(self) -> None:
+        expected = {
+            "roadmap": "План підготовки до іспиту",
+            "cheatsheet": "Конспект-шпаргалка",
+            "selftest": "Тест для самоперевірки",
+            "custom": "Власний промпт",
+            "none": "Без промпту (лише завантаження)",
+        }
+        self.assertEqual(len(PRESET_LABELS), len(expected))
+        for key, label in expected.items():
+            self.assertEqual(get_preset_label(key), label)
+            self.assertEqual(get_preset_key_from_label(label), key)
+            self.assertEqual(get_preset_key_from_label(key), key)
+
     def test_cli_flags_exporter_and_ui_modes(self) -> None:
         ui_args = parse_args(["--ui", "--no-reasoning"])
         self.assertTrue(ui_args.ui)
@@ -664,6 +688,808 @@ class TestGuiLifecycle(unittest.TestCase):
 
         fake_app.request_close.assert_called_once()
         self.assertIs(signal.getsignal(signal.SIGINT), prev_handler)
+
+
+class TestTlsFallbackDownloads(unittest.IsolatedAsyncioTestCase):
+    def test_is_tls_certificate_error_detection(self) -> None:
+        self.assertTrue(
+            is_tls_certificate_error(
+                PlaywrightError(
+                    "APIRequestContext.get: unable to verify the first certificate; "
+                    "if the root CA is installed locally, try running Node.js with --use-system-ca"
+                )
+            )
+        )
+        self.assertTrue(
+            is_tls_certificate_error(
+                PlaywrightError("APIRequestContext.get: self-signed certificate in chain")
+            )
+        )
+        self.assertTrue(
+            is_tls_certificate_error(
+                PlaywrightError("APIRequestContext.get: unable to get local issuer certificate")
+            )
+        )
+        self.assertFalse(
+            is_tls_certificate_error(PlaywrightError("Timeout 45000ms exceeded"))
+        )
+        self.assertFalse(
+            is_tls_certificate_error(PlaywrightError("read ECONNRESET"))
+        )
+
+    async def test_tls_fallback_caches_host_and_keeps_other_hosts_strict(self) -> None:
+        calls: list[tuple[str, bool]] = []
+
+        class _FakeResponse:
+            def __init__(self, url: str, payload: bytes, content_type: str = "application/pdf") -> None:
+                self.url = url
+                self.status = 200
+                self.headers = {"content-type": content_type}
+                self._payload = payload
+
+            async def body(self) -> bytes:
+                return self._payload
+
+        class _FakeRequestContext:
+            async def get(
+                self,
+                url: str,
+                *,
+                max_redirects: int = 10,
+                timeout: int = 45_000,
+                ignore_https_errors: bool | None = None,
+            ) -> _FakeResponse:
+                ignored = bool(ignore_https_errors)
+                calls.append((url, ignored))
+                if "vns.lpnu.ua" in url and not ignored:
+                    raise PlaywrightError(
+                        "APIRequestContext.get: unable to verify the first certificate; "
+                        "if the root CA is installed locally, try running Node.js with --use-system-ca"
+                    )
+                return _FakeResponse(url, b"%PDF-1.7\nlecture-bytes")
+
+        req_ctx = _FakeRequestContext()
+        insecure_hosts: set[str] = set()
+
+        # First call to vns.lpnu.ua fails TLS check and immediately retries with ignore_https_errors=True.
+        data1, _, _ = await fetch_authenticated_resource_bytes(
+            req_ctx,  # type: ignore[arg-type]
+            "https://vns.lpnu.ua/mod/resource/view.php?id=1039468",
+            insecure_hosts=insecure_hosts,
+        )
+        self.assertEqual(data1, b"%PDF-1.7\nlecture-bytes")
+        self.assertIn("vns.lpnu.ua", insecure_hosts)
+
+        # Second call to vns.lpnu.ua immediately uses ignore_https_errors=True (no failed attempt).
+        data2, _, _ = await fetch_authenticated_resource_bytes(
+            req_ctx,  # type: ignore[arg-type]
+            "https://vns.lpnu.ua/mod/resource/view.php?id=1042854",
+            insecure_hosts=insecure_hosts,
+        )
+        self.assertEqual(data2, b"%PDF-1.7\nlecture-bytes")
+
+        # Call to a different host stays verified (ignore_https_errors not set).
+        resp_other = await get_with_tls_fallback(
+            req_ctx,  # type: ignore[arg-type]
+            "https://docs.google.com/presentation/d/abc123/export/pdf",
+            insecure_hosts=insecure_hosts,
+        )
+        self.assertEqual(await resp_other.body(), b"%PDF-1.7\nlecture-bytes")
+
+        self.assertEqual(
+            calls,
+            [
+                ("https://vns.lpnu.ua/mod/resource/view.php?id=1039468", False),
+                ("https://vns.lpnu.ua/mod/resource/view.php?id=1039468", True),
+                ("https://vns.lpnu.ua/mod/resource/view.php?id=1042854", True),
+                ("https://docs.google.com/presentation/d/abc123/export/pdf", False),
+            ],
+        )
+
+    async def test_download_and_prepare_selected_recovers_from_tls_cert_error(self) -> None:
+        class _FakeResponse:
+            def __init__(self, url: str, payload: bytes) -> None:
+                self.url = url
+                self.status = 200
+                self.headers = {"content-type": "application/pdf"}
+                self._payload = payload
+
+            async def body(self) -> bytes:
+                return self._payload
+
+        class _FakeRequestContext:
+            async def get(
+                self,
+                url: str,
+                *,
+                max_redirects: int = 10,
+                timeout: int = 45_000,
+                ignore_https_errors: bool | None = None,
+            ) -> _FakeResponse:
+                if not ignore_https_errors:
+                    raise PlaywrightError(
+                        "APIRequestContext.get: unable to verify the first certificate; "
+                        "if the root CA is installed locally, try running Node.js with --use-system-ca"
+                    )
+                return _FakeResponse(url, f"%PDF-1.7\n{url}".encode("utf-8"))
+
+        outline = CourseOutline(
+            course_title="Дискретна математика",
+            course_url="https://vns.lpnu.ua/course/view.php?id=100",
+            detected_language="uk",
+        )
+        selected = [
+            ExportCandidateItem(
+                resource=CourseResource(
+                    item_id="m1",
+                    section_index=1,
+                    section_title="Тема 1",
+                    parent_folder=None,
+                    title="Лекція 2",
+                    mod_type="resource",
+                    url="https://vns.lpnu.ua/mod/resource/view.php?id=1039468",
+                    file_hint="pdf",
+                ),
+                classification=ClassifiedResource(
+                    item_id="m1",
+                    decision="keep",
+                    category="lecture_notes",
+                    reason="Lecture",
+                ),
+                selected=True,
+            ),
+            ExportCandidateItem(
+                resource=CourseResource(
+                    item_id="m2",
+                    section_index=2,
+                    section_title="Тема 2",
+                    parent_folder=None,
+                    title="Лекція 3",
+                    mod_type="resource",
+                    url="https://vns.lpnu.ua/mod/resource/view.php?id=1042854",
+                    file_hint="pdf",
+                ),
+                classification=ClassifiedResource(
+                    item_id="m2",
+                    decision="keep",
+                    category="lecture_notes",
+                    reason="Lecture",
+                ),
+                selected=True,
+            ),
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            course_dir = Path(tmp) / "course"
+            downloaded, dup_cnt, already_cnt, failed, skipped = (
+                await download_and_prepare_selected(
+                    _FakeRequestContext(),  # type: ignore[arg-type]
+                    outline=outline,
+                    selected_items=selected,
+                    course_dir=course_dir,
+                    manifest=None,
+                    target_notebook_url=None,
+                    max_concurrency=2,
+                )
+            )
+            self.assertEqual(len(downloaded), 2)
+            self.assertEqual(dup_cnt, 0)
+            self.assertEqual(already_cnt, 0)
+            self.assertEqual(failed, [])
+            self.assertEqual(skipped, [])
+            for item in downloaded:
+                self.assertTrue(item.local_path.exists())
+                self.assertEqual(item.ext, ".pdf")
+
+
+class TestNotebookLMUploaderReadiness(unittest.IsolatedAsyncioTestCase):
+    async def test_batch_one_waits_for_delayed_auto_opened_dialog_without_hold(
+        self,
+    ) -> None:
+        from contextlib import asynccontextmanager
+        from unittest import mock
+
+        from vns_helper.notebooklm import uploader as uploader_mod
+
+        uploaded_batches: list[list[str]] = []
+        hold_reasons: list[str] = []
+        rename_calls: list[str] = []
+
+        class _FakeFileChooser:
+            async def set_files(self, paths: list[str]) -> None:
+                uploaded_batches.append(list(paths))
+
+        class _FakeLocator:
+            def __init__(
+                self,
+                *,
+                visible: bool = False,
+                count: int = 0,
+                on_click=None,
+                children: dict[str, "_FakeLocator"] | None = None,
+            ) -> None:
+                self._visible = visible
+                self._count = count if count else (1 if visible else 0)
+                self._on_click = on_click
+                self._children = children or {}
+
+            async def count(self) -> int:
+                return self._count
+
+            def nth(self, _idx: int) -> "_FakeLocator":
+                return self
+
+            async def is_visible(self) -> bool:
+                return self._visible
+
+            async def click(self, timeout: int = 5_000) -> None:
+                if self._on_click is not None:
+                    self._on_click()
+
+            def locator(self, selector: str) -> "_FakeLocator":
+                return self._children.get(selector, _FakeLocator())
+
+            def get_by_role(self, *_args, **_kwargs) -> "_FakeLocator":
+                return _FakeLocator()
+
+            def get_by_text(self, *_args, **_kwargs) -> "_FakeLocator":
+                return _FakeLocator()
+
+        class _FakePage:
+            def __init__(self) -> None:
+                self.url = "https://notebooklm.google.com/"
+                self.polls_after_create = 0
+                self.dialog_open = False
+                self.upload_ready = False
+
+            async def goto(self, url: str, **_kwargs) -> None:
+                self.url = url
+
+            def _click_create(self) -> None:
+                # Angular switches URL immediately, before modal/toolbar finish mounting.
+                self.url = "https://notebooklm.google.com/notebook/nb-123"
+                self.polls_after_create = 0
+                self.dialog_open = False
+                self.upload_ready = False
+
+            def _click_add_sources(self) -> None:
+                self.dialog_open = True
+                self.upload_ready = True
+
+            def _click_upload(self) -> None:
+                # Uploading a batch closes the dialog (just like NotebookLM does).
+                self.dialog_open = False
+                self.upload_ready = False
+
+            def _advance_hydration(self) -> None:
+                if "/notebook/" in self.url and not uploaded_batches:
+                    self.polls_after_create += 1
+                    # Simulate Angular SPA taking 3 polls before auto-opening Add Sources dialog.
+                    if self.polls_after_create >= 3:
+                        self.dialog_open = True
+                        self.upload_ready = True
+
+            def locator(self, selector: str) -> _FakeLocator:
+                if selector == "button.create-new-button" and "/notebook/" not in self.url:
+                    return _FakeLocator(visible=True, on_click=self._click_create)
+
+                self._advance_hydration()
+
+                if "mat-dialog-container" in selector:
+                    if self.dialog_open:
+                        upload_btn = _FakeLocator(
+                            visible=self.upload_ready,
+                            on_click=self._click_upload,
+                        )
+                        return _FakeLocator(
+                            visible=True,
+                            children={"button.upload-button": upload_btn},
+                        )
+                    return _FakeLocator(visible=False)
+
+                if selector == "button.upload-button":
+                    return _FakeLocator(
+                        visible=self.upload_ready,
+                        on_click=self._click_upload,
+                    )
+
+                if selector == "button.add-source-button":
+                    # Add sources button appears once notebook is past initial mount.
+                    return _FakeLocator(
+                        visible=("/notebook/" in self.url and self.polls_after_create >= 3),
+                        on_click=self._click_add_sources,
+                    )
+
+                return _FakeLocator()
+
+            def get_by_role(self, *_args, **_kwargs) -> _FakeLocator:
+                return _FakeLocator()
+
+            def get_by_text(self, *_args, **_kwargs) -> _FakeLocator:
+                return _FakeLocator()
+
+            @asynccontextmanager
+            async def expect_file_chooser(self, timeout: int = 8_000):
+                class _Info:
+                    @property
+                    async def value(self) -> _FakeFileChooser:
+                        return _FakeFileChooser()
+
+                yield _Info()
+
+        class _FakeContext:
+            def __init__(self, page: _FakePage) -> None:
+                self._page = page
+
+            async def new_page(self) -> _FakePage:
+                return self._page
+
+        class _FakeBrowser:
+            def __init__(self, page: _FakePage) -> None:
+                self.contexts = [_FakeContext(page)]
+
+        fake_page = _FakePage()
+        fake_browser = _FakeBrowser(fake_page)
+
+        async def _fast_sleep(_seconds: float) -> None:
+            return None
+
+        async def _fake_hold(reason: str) -> None:
+            hold_reasons.append(reason)
+
+        async def _fake_rename(_page, title: str) -> bool:
+            rename_calls.append(title)
+            return True
+
+        async def _fake_settle(_page, *, timeout_sec: int = 180) -> list[str]:
+            return []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            course_dir = Path(tmp)
+            files = []
+            for idx in range(1, 13):
+                p = course_dir / f"{idx:02d}_lecture.pdf"
+                p.write_bytes(b"%PDF-1.7\n")
+                files.append(p)
+
+            with (
+                mock.patch.object(uploader_mod, "cancellable_sleep", _fast_sleep),
+                mock.patch.object(uploader_mod, "_rename_notebook_title", _fake_rename),
+                mock.patch.object(uploader_mod, "_wait_for_ingestion_settle", _fake_settle),
+            ):
+                nb_url, count, warnings, prompt_sent = (
+                    await uploader_mod.upload_sources_to_notebooklm(
+                        fake_browser,  # type: ignore[arg-type]
+                        upload_files=files,
+                        course_dir=course_dir,
+                        notebook_title="Дискретна математика",
+                        batch_size=10,
+                        on_hold=_fake_hold,
+                    )
+                )
+
+        self.assertEqual(nb_url, "https://notebooklm.google.com/notebook/nb-123")
+        self.assertEqual(count, 12)
+        self.assertEqual(warnings, [])
+        self.assertFalse(prompt_sent)
+        self.assertEqual(hold_reasons, [])
+        self.assertEqual([len(b) for b in uploaded_batches], [10, 2])
+        # Pre-upload rename should be skipped while the auto-opened Add Sources dialog is open;
+        # post-upload rename runs once after uploads finish.
+        self.assertEqual(rename_calls, ["Дискретна математика"])
+
+    async def test_two_step_empty_state_upload_button_opens_modal_then_triggers_picker(
+        self,
+    ) -> None:
+        from contextlib import asynccontextmanager
+        from unittest import mock
+
+        from vns_helper.notebooklm import uploader as uploader_mod
+
+        attached: list[list[str]] = []
+
+        class _FakeFileChooser:
+            async def set_files(self, paths: list[str]) -> None:
+                attached.append(list(paths))
+
+        class _FakeLocator:
+            def __init__(
+                self,
+                *,
+                visible: bool = False,
+                on_click=None,
+                children: dict[str, "_FakeLocator"] | None = None,
+            ) -> None:
+                self._visible = visible
+                self._on_click = on_click
+                self._children = children or {}
+
+            async def count(self) -> int:
+                return 1 if self._visible else 0
+
+            def nth(self, _idx: int) -> "_FakeLocator":
+                return self
+
+            async def is_visible(self) -> bool:
+                return self._visible
+
+            async def click(self, timeout: int = 5_000) -> None:
+                if self._on_click is not None:
+                    self._on_click()
+
+            def locator(self, selector: str) -> "_FakeLocator":
+                return self._children.get(selector, _FakeLocator())
+
+            def get_by_role(self, *_args, **_kwargs) -> "_FakeLocator":
+                return _FakeLocator()
+
+            def get_by_text(self, *_args, **_kwargs) -> "_FakeLocator":
+                return _FakeLocator()
+
+        class _TwoStepPage:
+            def __init__(self) -> None:
+                self.dialog_open = False
+                self.chooser_opened = False
+
+            def _click_outer_upload(self) -> None:
+                # Clicking outer empty-state button opens the modal instead of OS file picker.
+                self.dialog_open = True
+
+            def _click_dialog_upload(self) -> None:
+                self.chooser_opened = True
+
+            def locator(self, selector: str) -> _FakeLocator:
+                if "mat-dialog-container" in selector:
+                    if self.dialog_open:
+                        inner_btn = _FakeLocator(
+                            visible=True,
+                            on_click=self._click_dialog_upload,
+                        )
+                        return _FakeLocator(
+                            visible=True,
+                            children={"button.upload-button": inner_btn},
+                        )
+                    return _FakeLocator(visible=False)
+
+                if selector == "button.upload-button" and not self.dialog_open:
+                    return _FakeLocator(
+                        visible=True,
+                        on_click=self._click_outer_upload,
+                    )
+
+                return _FakeLocator()
+
+            def get_by_role(self, *_args, **_kwargs) -> _FakeLocator:
+                return _FakeLocator()
+
+            def get_by_text(self, *_args, **_kwargs) -> _FakeLocator:
+                return _FakeLocator()
+
+            @asynccontextmanager
+            async def expect_file_chooser(self, timeout: int = 8_000):
+                page_ref = self
+                page_ref.chooser_opened = False
+
+                class _Info:
+                    @property
+                    async def value(self) -> _FakeFileChooser:
+                        if not page_ref.chooser_opened:
+                            raise PlaywrightError("Timeout 8000ms exceeded waiting for event 'filechooser'")
+                        return _FakeFileChooser()
+
+                yield _Info()
+
+        async def _fast_sleep(_seconds: float) -> None:
+            return None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "01_lecture.pdf"
+            p.write_bytes(b"%PDF-1.7\n")
+            with mock.patch.object(uploader_mod, "cancellable_sleep", _fast_sleep):
+                ok = await uploader_mod._trigger_file_upload(
+                    _TwoStepPage(),  # type: ignore[arg-type]
+                    [p],
+                )
+
+        self.assertTrue(ok)
+        self.assertEqual(len(attached), 1)
+        self.assertEqual(len(attached[0]), 1)
+
+    def test_log_panel_preserves_newlines_on_prefixed_lines(self) -> None:
+        from vns_helper.ui.components.log_panel import LiveLogPanel
+
+        inserted: list[tuple[str, str]] = []
+
+        class _FakeTextbox:
+            def insert(self, _index: str, text: str, tag: str = "") -> None:
+                inserted.append((text, tag))
+
+        panel = object.__new__(LiveLogPanel)
+        panel.textbox = _FakeTextbox()  # type: ignore[assignment]
+
+        panel._insert_highlighted_line("info", "[UPLOAD] Uploading batch 1/2\n")
+        panel._insert_highlighted_line("hold", "[HOLD] Could not trigger\n")
+
+        rendered = "".join(text for text, _ in inserted)
+        self.assertEqual(
+            rendered,
+            "[UPLOAD] Uploading batch 1/2\n[HOLD] Could not trigger\n",
+        )
+
+    async def test_ukrainian_studio_video_overview_and_chat_chips_never_match_upload_trigger(
+        self,
+    ) -> None:
+        from vns_helper.notebooklm import uploader as uploader_mod
+
+        class _TextButtonLocator:
+            def __init__(self, label: str, visible: bool = True) -> None:
+                self.label = label
+                self._visible = visible
+
+            async def count(self) -> int:
+                return 1 if self._visible else 0
+
+            def nth(self, _idx: int) -> "_TextButtonLocator":
+                return self
+
+            async def is_visible(self) -> bool:
+                return self._visible
+
+        class _EmptyLocator:
+            async def count(self) -> int:
+                return 0
+
+            def nth(self, _idx: int) -> "_EmptyLocator":
+                return self
+
+            async def is_visible(self) -> bool:
+                return False
+
+        class _UkStudioPage:
+            buttons = (
+                "Аудіопереказ",
+                "Презентація",
+                "Відеоогляд",
+                "Ментальна карта",
+                "Звіти",
+                "Флешкартки",
+                "Тест",
+                "Інфографіка",
+                "Комікси",
+                "Я хочу завантажити власні матеріали",
+                "Створити відеоогляд",
+            )
+
+            def locator(self, _selector: str) -> _EmptyLocator:
+                return _EmptyLocator()
+
+            def get_by_role(self, _role: str, *, name: str = "", exact: bool = False):
+                needle = name.lower()
+                for label in self.buttons:
+                    if (label.lower() == needle) if exact else (needle in label.lower()):
+                        return _TextButtonLocator(label)
+                return _EmptyLocator()
+
+            def get_by_text(self, text: str, *, exact: bool = False):
+                return self.get_by_role("text", name=text, exact=exact)
+
+        trigger, in_dialog = await uploader_mod._find_upload_trigger(
+            _UkStudioPage()  # type: ignore[arg-type]
+        )
+        self.assertIsNone(trigger)
+        self.assertFalse(in_dialog)
+
+    async def test_ukrainian_gemini_notebook_dodaty_faily_and_creating_url_handling(
+        self,
+    ) -> None:
+        from vns_helper.notebooklm import uploader as uploader_mod
+
+        # Transient `/notebook/creating` must NOT be treated as a ready notebook URL.
+        self.assertFalse(
+            uploader_mod.is_ready_notebook_url(
+                "https://notebooklm.google.com/notebook/creating"
+            )
+        )
+        self.assertFalse(
+            uploader_mod.is_ready_notebook_url(
+                "https://notebook.google.com/notebook/new"
+            )
+        )
+        self.assertTrue(
+            uploader_mod.is_ready_notebook_url(
+                "https://notebook.google.com/notebook/a4439e09-3cc9-41be-a39e-fa4139ab31d7?addSource=true"
+            )
+        )
+        self.assertEqual(
+            uploader_mod.canonicalize_notebook_url(
+                "https://notebook.google.com/notebook/a4439e09-3cc9-41be-a39e-fa4139ab31d7?addSource=true"
+            ),
+            "https://notebook.google.com/notebook/a4439e09-3cc9-41be-a39e-fa4139ab31d7",
+        )
+        self.assertTrue(
+            uploader_mod.is_notebooklm_host(
+                "https://notebook.google.com/notebook/a4439e09-3cc9-41be-a39e-fa4139ab31d7"
+            )
+        )
+        self.assertTrue(
+            uploader_mod.is_notebooklm_host("https://notebooklm.google.com/")
+        )
+
+        class _MatchedButton:
+            def __init__(self, label: str) -> None:
+                self.label = label
+
+            async def count(self) -> int:
+                return 1
+
+            def nth(self, _idx: int) -> "_MatchedButton":
+                return self
+
+            async def is_visible(self) -> bool:
+                return True
+
+        class _EmptyLoc:
+            async def count(self) -> int:
+                return 0
+
+            def nth(self, _idx: int) -> "_EmptyLoc":
+                return self
+
+            async def is_visible(self) -> bool:
+                return False
+
+        class _UkModalDialog:
+            buttons = (
+                "Додати файли",
+                "Вебсайти",
+                "Play Книги",
+                "Диск",
+                "Підручники",
+                "Скопійований текст",
+            )
+
+            async def count(self) -> int:
+                return 1
+
+            def nth(self, _idx: int) -> "_UkModalDialog":
+                return self
+
+            async def is_visible(self) -> bool:
+                return True
+
+            def locator(self, _selector: str) -> _EmptyLoc:
+                return _EmptyLoc()
+
+            def get_by_role(self, role: str, *, name: str = "", exact: bool = False):
+                if role != "button":
+                    return _EmptyLoc()
+                needle = name.lower()
+                for label in self.buttons:
+                    if (label.lower() == needle) if exact else (needle in label.lower()):
+                        return _MatchedButton(label)
+                return _EmptyLoc()
+
+            def get_by_text(self, _text: str, *, exact: bool = False) -> _EmptyLoc:
+                return _EmptyLoc()
+
+        class _UkGeminiNotebookPage:
+            def locator(self, selector: str):
+                if "mat-dialog-container" in selector:
+                    return _UkModalDialog()
+                return _EmptyLoc()
+
+            def get_by_role(self, *_args, **_kwargs) -> _EmptyLoc:
+                return _EmptyLoc()
+
+            def get_by_text(self, *_args, **_kwargs) -> _EmptyLoc:
+                return _EmptyLoc()
+
+        trigger, in_dialog = await uploader_mod._find_upload_trigger(
+            _UkGeminiNotebookPage()  # type: ignore[arg-type]
+        )
+        self.assertIsNotNone(trigger)
+        self.assertTrue(in_dialog)
+        self.assertEqual(getattr(trigger, "label", None), "Додати файли")
+
+
+class TestTouchpadAndMouseScrollRouting(unittest.TestCase):
+    def test_decode_touchpad_delta_and_compute_scroll_pixels(self) -> None:
+        from vns_helper.ui.components.scrolling import (
+            compute_scroll_pixels,
+            decode_touchpad_delta,
+        )
+
+        # Packed (dx=0, dy=-24) -> scroll down 24px at 100% DPI
+        packed_down = (0 << 16) | (-24 & 0xFFFF)
+        self.assertEqual(decode_touchpad_delta(packed_down), (0, -24))
+        self.assertEqual(
+            compute_scroll_pixels(packed_down, is_touchpad=True, dpi_scale=1.0),
+            24,
+        )
+
+        # Packed (dx=-5, dy=15) -> scroll up 15px at 100% DPI
+        packed_up = ((-5 & 0xFFFF) << 16) | (15 & 0xFFFF)
+        self.assertEqual(decode_touchpad_delta(packed_up), (-5, 15))
+        self.assertEqual(
+            compute_scroll_pixels(packed_up, is_touchpad=True, dpi_scale=1.0),
+            -15,
+        )
+
+        # Horizontal-only swipe produces 0 vertical scroll
+        packed_horiz = ((18 & 0xFFFF) << 16) | 0
+        self.assertEqual(
+            compute_scroll_pixels(packed_horiz, is_touchpad=True, dpi_scale=1.0),
+            0,
+        )
+
+        # MouseWheel standard Windows detent (+/-120) and small high-res increments
+        self.assertEqual(
+            compute_scroll_pixels(-120, is_touchpad=False, dpi_scale=1.0, platform="win32"),
+            60,
+        )
+        self.assertEqual(
+            compute_scroll_pixels(120, is_touchpad=False, dpi_scale=1.0, platform="win32"),
+            -60,
+        )
+        self.assertEqual(
+            compute_scroll_pixels(-1, is_touchpad=False, dpi_scale=1.0, platform="win32"),
+            1,
+        )
+        self.assertEqual(
+            compute_scroll_pixels(0, event_num=4, dpi_scale=1.0),
+            -60,
+        )
+        self.assertEqual(
+            compute_scroll_pixels(0, event_num=5, dpi_scale=1.0),
+            60,
+        )
+
+    def test_canvas_scrolls_with_touchpad_and_mousewheel_events(self) -> None:
+        import tkinter as tk
+
+        from vns_helper.ui.components.scrolling import bind_scrollable_canvas
+
+        root = tk.Tk()
+        try:
+            root.geometry("320x220")
+            container = tk.Frame(root)
+            container.pack(fill="both", expand=True)
+
+            canvas = tk.Canvas(container, width=300, height=200)
+            canvas.pack(fill="both", expand=True)
+
+            body = tk.Frame(canvas, width=300, height=1200)
+            body.pack_propagate(False)
+            child_lbl = tk.Label(body, text="Row 1")
+            child_lbl.pack()
+            canvas.create_window((0, 0), window=body, anchor="nw")
+            canvas.configure(scrollregion=(0, 0, 300, 1200))
+
+            bind_scrollable_canvas(container, canvas)
+            root.update()
+            canvas.yview_moveto(0.0)
+            root.update()
+
+            y0 = canvas.yview()[0]
+
+            # Simulate Tk 9.0 Precision Touchpad gesture over a child label inside the block
+            packed_down = (0 << 16) | (-80 & 0xFFFF)
+            try:
+                child_lbl.event_generate("<TouchpadScroll>", delta=packed_down)
+                root.update()
+                y_after_touchpad = canvas.yview()[0]
+                self.assertGreater(y_after_touchpad, y0)
+            except tk.TclError:
+                # Tk 8.6 does not define <TouchpadScroll>
+                y_after_touchpad = y0
+
+            # Simulate standard MouseWheel scroll down over the same child label
+            child_lbl.event_generate("<MouseWheel>", delta=-120)
+            root.update()
+            y_after_wheel = canvas.yview()[0]
+            self.assertGreater(y_after_wheel, y_after_touchpad)
+        finally:
+            root.destroy()
 
 
 if __name__ == "__main__":

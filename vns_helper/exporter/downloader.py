@@ -14,6 +14,7 @@ import zipfile
 
 from playwright.async_api import APIRequestContext, Error as PlaywrightError
 
+from vns_helper.browser.cdp import get_with_tls_fallback
 from vns_helper.exporter.converter import prepare_file_for_notebooklm
 from vns_helper.exporter.models import (
     CourseManifest,
@@ -487,13 +488,20 @@ async def _fetch_with_retries(
     *,
     max_attempts: int = 3,
     timeout_ms: int = 45_000,
+    insecure_hosts: set[str] | None = None,
 ) -> tuple[bytes, dict[str, str], str, int]:
     """Perform an authenticated GET request with bounded retries on transient errors."""
     last_exc: Exception | None = None
     for attempt in range(1, max_attempts + 1):
         check_cancelled()
         try:
-            resp = await request_ctx.get(url, max_redirects=10, timeout=timeout_ms)
+            resp = await get_with_tls_fallback(
+                request_ctx,
+                url,
+                max_redirects=10,
+                timeout_ms=timeout_ms,
+                insecure_hosts=insecure_hosts,
+            )
             status = resp.status
             headers = {k.lower(): v for k, v in resp.headers.items()}
             final_url = resp.url or url
@@ -524,6 +532,8 @@ async def _fetch_with_retries(
 async def fetch_authenticated_resource_bytes(
     request_ctx: APIRequestContext,
     url: str,
+    *,
+    insecure_hosts: set[str] | None = None,
 ) -> tuple[bytes, dict[str, str], str]:
     """Download a Moodle resource (resolving `/mod/resource/view.php` wrappers & checking login).
 
@@ -531,9 +541,10 @@ async def fetch_authenticated_resource_bytes(
     - ``MoodleSessionExpiredError`` if redirected to Moodle login.
     - ``RuntimeError`` if HTTP error or unresolvable HTML page.
     """
+    effective_insecure_hosts = set() if insecure_hosts is None else insecure_hosts
     target_url = resolve_download_url_for_resource(url)
     data, headers, final_url, status = await _fetch_with_retries(
-        request_ctx, target_url
+        request_ctx, target_url, insecure_hosts=effective_insecure_hosts
     )
 
     content_type = headers.get("content-type", "")
@@ -550,7 +561,7 @@ async def fetch_authenticated_resource_bytes(
         resolved = extract_resource_binary_url(html_text, final_url)
         if resolved and resolved != target_url:
             data, headers, final_url, status = await _fetch_with_retries(
-                request_ctx, resolved
+                request_ctx, resolved, insecure_hosts=effective_insecure_hosts
             )
             content_type = headers.get("content-type", "")
             content_disp = headers.get("content-disposition", "")
@@ -562,7 +573,7 @@ async def fetch_authenticated_resource_bytes(
         ):
             fd_url = append_forcedownload_param(target_url)
             data, headers, final_url, status = await _fetch_with_retries(
-                request_ctx, fd_url
+                request_ctx, fd_url, insecure_hosts=effective_insecure_hosts
             )
             content_type = headers.get("content-type", "")
             content_disp = headers.get("content-disposition", "")
@@ -625,6 +636,7 @@ async def download_and_prepare_selected(
 
     # 2. Bounded concurrent authenticated download.
     sem = asyncio.Semaphore(max(1, max_concurrency))
+    insecure_hosts: set[str] = set()
     raw_results: dict[
         int, tuple[ExportCandidateItem, bytes, dict[str, str], str] | Exception
     ] = {}
@@ -637,7 +649,9 @@ async def download_and_prepare_selected(
             )
             try:
                 data, headers, final_url = await fetch_authenticated_resource_bytes(
-                    request_ctx, item.resource.url
+                    request_ctx,
+                    item.resource.url,
+                    insecure_hosts=insecure_hosts,
                 )
                 raw_results[order_idx] = (item, data, headers, final_url)
             except MoodleSessionExpiredError:

@@ -6,8 +6,11 @@ import asyncio
 import json
 import urllib.error
 import urllib.request
+from urllib.parse import urlparse
 
 from playwright.async_api import (
+    APIRequestContext,
+    APIResponse,
     Browser,
     Error as PlaywrightError,
     Page,
@@ -15,7 +18,86 @@ from playwright.async_api import (
 )
 
 from vns_helper.models import TabInfo
+from vns_helper.runtime import emit_log
 from vns_helper.utils.text import is_vns_course_url
+
+TLS_CERT_ERROR_MARKERS: tuple[str, ...] = (
+    "unable to verify the first certificate",
+    "unable to get local issuer certificate",
+    "unable to get issuer certificate",
+    "unable to verify leaf signature",
+    "unable_to_verify_leaf_signature",
+    "self-signed certificate",
+    "self signed certificate",
+    "depth_zero_self_signed_cert",
+    "self_signed_cert_in_chain",
+    "certificate has expired",
+    "cert_has_expired",
+    "certificate is not yet valid",
+    "cert_not_yet_valid",
+    "cert_untrusted",
+    "err_tls_",
+    "err_cert_",
+    "--use-system-ca",
+)
+
+
+def is_tls_certificate_error(exc: Exception) -> bool:
+    """Return True if an exception indicates a Node.js/Playwright TLS certificate check failure."""
+    msg = str(exc).lower()
+    return any(marker in msg for marker in TLS_CERT_ERROR_MARKERS)
+
+
+async def get_with_tls_fallback(
+    request_ctx: APIRequestContext,
+    url: str,
+    *,
+    max_redirects: int = 10,
+    timeout_ms: int = 45_000,
+    insecure_hosts: set[str] | None = None,
+) -> APIResponse:
+    """Perform an authenticated GET, retrying with `ignore_https_errors=True` on TLS cert errors.
+
+    Playwright's `APIRequestContext` uses bundled Node.js rather than Chrome's TLS stack, so
+    servers with incomplete certificate chains or locally trusted CAs (such as university Moodle
+    instances) can fail with `unable to verify the first certificate` even when Chrome trusts them.
+    """
+    host = urlparse(url).netloc.lower()
+    use_insecure = bool(
+        host and insecure_hosts is not None and host in insecure_hosts
+    )
+
+    try:
+        if use_insecure:
+            return await request_ctx.get(
+                url,
+                max_redirects=max_redirects,
+                timeout=timeout_ms,
+                ignore_https_errors=True,
+            )
+        return await request_ctx.get(
+            url,
+            max_redirects=max_redirects,
+            timeout=timeout_ms,
+        )
+    except PlaywrightError as exc:
+        if use_insecure or not is_tls_certificate_error(exc):
+            raise
+        first_time_for_host = True
+        if host and insecure_hosts is not None:
+            first_time_for_host = host not in insecure_hosts
+            insecure_hosts.add(host)
+        if first_time_for_host:
+            emit_log(
+                f"[WARN] TLS certificate verification failed for {host or url} in Playwright's "
+                "HTTP client; retrying with ignore_https_errors=True."
+            )
+        return await request_ctx.get(
+            url,
+            max_redirects=max_redirects,
+            timeout=timeout_ms,
+            ignore_https_errors=True,
+        )
 
 
 async def select_active_page(browser: Browser) -> Page:

@@ -31,7 +31,7 @@ from vns_helper.exporter.pipeline import (
 from vns_helper.models import TabInfo
 from vns_helper.ui.components import HeaderBar
 from vns_helper.ui.tabs import LectureExporterTab, SettingsTab
-from vns_helper.ui.theme import AppFonts
+from vns_helper.ui.theme import COLORS, AppFonts
 from vns_helper.ui.worker import AsyncExporterWorker
 
 
@@ -55,8 +55,9 @@ class VNSHelperApp(ctk.CTk):
         ctk.set_default_color_theme("blue")
 
         self.title("VNS Helper — Lecture Exporter")
-        self.geometry("1240x860")
-        self.minsize(1020, 700)
+        self.configure(fg_color=COLORS["bg_app"])
+        self.geometry("1220x820")
+        self.minsize(980, 640)
 
         self._closing = False
         self._close_requested = False
@@ -66,23 +67,40 @@ class VNSHelperApp(ctk.CTk):
         self._exporter_task_kind: str = ""
 
         self._cdp_check_in_flight = False
+        self._active_tab = "Lecture Exporter"
 
         self.fonts = AppFonts.create()
         initial_cfg = load_env_settings(DEFAULT_ENV_PATH, DEFAULT_ENV_EXAMPLE_PATH)
 
         self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(0, weight=0)
         self.grid_rowconfigure(1, weight=1)
 
-        self.header = HeaderBar(self, self.fonts)
-        self.header.grid(row=0, column=0, sticky="ew", padx=14, pady=(12, 4))
+        self.header = HeaderBar(
+            self,
+            self.fonts,
+            on_tab_change=self._switch_tab,
+            on_open_settings=lambda: self._switch_tab("Settings"),
+            on_refresh_cdp=lambda: self._trigger_cdp_check(log_result=True),
+        )
+        self.header.grid(row=0, column=0, sticky="ew")
 
-        self.tabview = ctk.CTkTabview(self, corner_radius=12)
-        self.tabview.grid(row=1, column=0, sticky="nsew", padx=14, pady=(4, 14))
-        self.tabview.add("Lecture Exporter")
-        self.tabview.add("Settings")
+        self._page_host = ctk.CTkFrame(
+            self, fg_color=COLORS["bg_app"], corner_radius=0, border_width=0
+        )
+        self._page_host.grid(row=1, column=0, sticky="nsew")
+        self._page_host.grid_columnconfigure(0, weight=1)
+        self._page_host.grid_rowconfigure(0, weight=1)
+
+        self._exporter_page = ctk.CTkFrame(
+            self._page_host, fg_color=COLORS["bg_app"], corner_radius=0
+        )
+        self._settings_page = ctk.CTkFrame(
+            self._page_host, fg_color=COLORS["bg_app"], corner_radius=0
+        )
 
         self.exporter_tab = LectureExporterTab(
-            self.tabview.tab("Lecture Exporter"),
+            self._exporter_page,
             self.fonts,
             initial_cfg,
             on_scan_tabs=lambda: self._trigger_cdp_check(log_result=True),
@@ -91,16 +109,20 @@ class VNSHelperApp(ctk.CTk):
             on_resume_hold=self._resume_exporter_hold,
             on_stop=self._stop_exporter_task,
             on_open_folder=self._open_exporter_folder,
-            on_open_settings=lambda: self.tabview.set("Settings"),
+            on_open_settings=lambda: self._switch_tab("Settings"),
         )
         self.settings_tab = SettingsTab(
-            self.tabview.tab("Settings"),
+            self._settings_page,
             self.fonts,
             initial_cfg,
             on_test_cdp=lambda: self._trigger_cdp_check(log_result=False),
             on_settings_changed=self._sync_ui_from_settings,
             on_log=self._broadcast_settings_log,
         )
+
+        self._exporter_page.grid(row=0, column=0, sticky="nsew")
+        self._settings_page.grid(row=0, column=0, sticky="nsew")
+        self._settings_page.grid_remove()
 
         self._sync_ui_from_settings()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -109,6 +131,19 @@ class VNSHelperApp(ctk.CTk):
         self.after(300, lambda: self._trigger_cdp_check(log_result=False))
         # Lightweight poll so SIGINT (Ctrl+C) closes the GUI cleanly on the main thread.
         self.after(150, self._poll_close_request)
+
+    def _switch_tab(self, tab_name: str) -> None:
+        """Switch the active workspace view from the header segmented control."""
+        target = "Settings" if tab_name == "Settings" else "Lecture Exporter"
+        self._active_tab = target
+        self.header.set_active_tab(target)
+        if target == "Settings":
+            self._exporter_page.grid_remove()
+            self._settings_page.grid()
+        else:
+            self._settings_page.grid_remove()
+            self._exporter_page.grid()
+            self.after_idle(self.exporter_tab.splitter.relayout)
 
     # ------------------------------------------------------------------
     # Thread-Safe Main-Thread Dispatch & Worker Guard
@@ -243,7 +278,7 @@ class VNSHelperApp(ctk.CTk):
             self.exporter_tab.log_panel.append(
                 "error", f"[ERROR] Invalid settings: {err}"
             )
-            self.tabview.set("Settings")
+            self._switch_tab("Settings")
             self.settings_tab.set_feedback(f"Validation error: {err}", is_error=True)
             return
 
@@ -251,13 +286,14 @@ class VNSHelperApp(ctk.CTk):
             self.exporter_tab.log_panel.append(
                 "error", "[ERROR] GEMINI_API_KEY is empty. Configure it in Settings."
             )
-            self.tabview.set("Settings")
+            self._switch_tab("Settings")
             return
 
         course_url = self.exporter_tab.get_selected_course_url()
         self._exporter_running = True
         self._exporter_held_active = False
         self._exporter_task_kind = "Scan & Classify"
+        self.exporter_tab.log_panel.notify_run_started()
         self._refresh_controls()
         self.exporter_tab.set_status_text(
             "Scanning & classifying course...", running=True
@@ -351,7 +387,7 @@ class VNSHelperApp(ctk.CTk):
             self.exporter_tab.log_panel.append(
                 "error", f"[ERROR] Invalid settings: {err}"
             )
-            self.tabview.set("Settings")
+            self._switch_tab("Settings")
             self.settings_tab.set_feedback(f"Validation error: {err}", is_error=True)
             return
 
@@ -376,6 +412,7 @@ class VNSHelperApp(ctk.CTk):
         self._exporter_running = True
         self._exporter_held_active = False
         self._exporter_task_kind = "Download" if download_only else "NotebookLM Export"
+        self.exporter_tab.log_panel.notify_run_started()
         self._refresh_controls()
         self.exporter_tab.set_status_text(
             (

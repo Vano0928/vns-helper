@@ -9,6 +9,7 @@ from urllib.parse import parse_qs, unquote, urlencode, urljoin, urlparse, urlunp
 
 from playwright.async_api import Error as PlaywrightError, Page
 
+from vns_helper.browser.cdp import get_with_tls_fallback
 from vns_helper.exporter.models import (
     CourseLanguage,
     CourseOutline,
@@ -804,6 +805,7 @@ async def scrape_course_outline(page: Page) -> CourseOutline:
 
     # Step 1c: Traverse standalone `/mod/folder/view.php` pages via authenticated context.request.
     if standalone_folders:
+        insecure_hosts: set[str] = set()
         emit_log(
             f"[SCAN] Found {len(standalone_folders)} standalone folder link(s); inspecting..."
         )
@@ -823,10 +825,12 @@ async def scrape_course_outline(page: Page) -> CourseOutline:
                 continue
 
             try:
-                resp = await page.context.request.get(
+                resp = await get_with_tls_fallback(
+                    page.context.request,
                     folder_res.url,
                     max_redirects=10,
-                    timeout=20_000,
+                    timeout_ms=20_000,
+                    insecure_hosts=insecure_hosts,
                 )
                 html_text = await resp.text()
                 if is_moodle_login_html(html_text, resp.url):

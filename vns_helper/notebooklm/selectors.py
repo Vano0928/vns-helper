@@ -4,6 +4,11 @@ from __future__ import annotations
 
 NOTEBOOKLM_HOME_URL = "https://notebooklm.google.com/"
 
+NOTEBOOKLM_HOSTS: tuple[str, ...] = (
+    "notebooklm.google.com",
+    "notebook.google.com",
+)
+
 GOOGLE_AUTH_URL_MARKERS: tuple[str, ...] = (
     "accounts.google.com",
     "/servicelogin",
@@ -64,8 +69,10 @@ NOTEBOOK_TITLE_CSS_SELECTORS: tuple[str, ...] = (
 ADD_SOURCES_TEXT_PATTERNS: tuple[str, ...] = (
     "Add sources",
     "Add source",
+    "Upload a source",
     "Додати джерела",
     "Додати джерело",
+    "Завантажити джерело",
     "Add",
     "Додати",
 )
@@ -81,28 +88,59 @@ ADD_SOURCES_CSS_SELECTORS: tuple[str, ...] = (
 # ---------------------------------------------------------------------------
 # 4. Upload Files / Choose File Trigger (inside Add Sources dialog)
 # ---------------------------------------------------------------------------
+# Full patterns safe ONLY inside an active Add Sources modal dialog.
+# Never include generic Ukrainian words like "Огляд" (substring of "Відеоогляд").
 UPLOAD_FILES_TEXT_PATTERNS: tuple[str, ...] = (
+    "Add files",
+    "Add file",
     "Upload sources",
     "Upload files",
     "Choose file",
     "Select files",
+    "Select from device",
     "Upload from your computer",
     "Upload from your device",
-    "Upload",
+    "Додати файли",
+    "Додати файл",
     "Завантажити джерела",
     "Завантажити файли",
     "Вибрати файл",
     "Виберіть файл",
+    "Вибрати з пристрою",
     "Завантажити з комп'ютера",
     "Завантажити з пристрою",
+    "Upload",
     "Завантажити",
+)
+
+# Strict multi-word patterns safe when searching outside a detected dialog container
+# (avoids matching Studio cards like "Відеоогляд" or chat chips like "Я хочу завантажити...").
+UPLOAD_FILES_STRICT_TEXT_PATTERNS: tuple[str, ...] = (
+    "Add files",
+    "Add file",
+    "Upload files",
+    "Choose file",
+    "Select files",
+    "Select from device",
+    "Upload from your computer",
+    "Upload from your device",
+    "Додати файли",
+    "Додати файл",
+    "Завантажити файли",
+    "Вибрати файл",
+    "Виберіть файл",
+    "Вибрати з пристрою",
+    "Завантажити з комп'ютера",
+    "Завантажити з пристрою",
 )
 
 UPLOAD_FILES_CSS_SELECTORS: tuple[str, ...] = (
     "button.upload-button",
     "[data-testid='upload-source-button']",
+    "button[aria-label*='Add file' i]",
     "button[aria-label*='Upload' i]",
     "button[aria-label*='Choose file' i]",
+    "button[aria-label*='Додати файл' i]",
     "button[aria-label*='Завантаж' i]",
     "button[aria-label*='Вибрати файл' i]",
     ".dropzone button",
@@ -110,7 +148,27 @@ UPLOAD_FILES_CSS_SELECTORS: tuple[str, ...] = (
     ".dropzone",
 )
 
+# Strict CSS selectors safe outside a detected dialog container (avoids generic
+# aria-label*='Завантаж' which in Ukrainian also matches "Download").
+UPLOAD_FILES_STRICT_CSS_SELECTORS: tuple[str, ...] = (
+    "button.upload-button",
+    "[data-testid='upload-source-button']",
+    "button[aria-label*='Add file' i]",
+    "button[aria-label*='Upload file' i]",
+    "button[aria-label*='Upload source' i]",
+    "button[aria-label*='Choose file' i]",
+    "button[aria-label*='Додати файл' i]",
+    "button[aria-label*='Завантажити файл' i]",
+    "button[aria-label*='Завантажити джерел' i]",
+    "button[aria-label*='Вибрати файл' i]",
+    ".dropzone button",
+    ".upload-dropzone button",
+    ".dropzone",
+)
+
 FILE_INPUT_SELECTOR = "input[type='file']"
+
+DIALOG_CONTAINER_SELECTOR = "mat-dialog-container:visible, [role='dialog']:visible"
 
 MODAL_CLOSE_CSS_SELECTORS: tuple[str, ...] = (
     "mat-dialog-container button[aria-label*='Close' i]",
@@ -150,9 +208,11 @@ CHAT_INPUT_CSS_SELECTORS: tuple[str, ...] = (
     "textarea[aria-label*='Query' i]",
     "textarea[aria-label*='Ask' i]",
     "textarea[aria-label*='запит' i]",
+    "textarea[aria-label*='Поставте' i]",
     "textarea[placeholder*='Start typing' i]",
     "textarea[placeholder*='Почніть вводити' i]",
     "textarea[placeholder*='Ask' i]",
+    "textarea[placeholder*='Поставте' i]",
     "textarea[placeholder*='Запит' i]",
     "textarea[placeholder*='Напишіть' i]",
     "form textarea",
