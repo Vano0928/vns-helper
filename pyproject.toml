@@ -1,0 +1,12 @@
+[project]
+name = "vns-helper"
+version = "0.1.0"
+description = "Export VNS (Moodle) course lecture materials into Google NotebookLM using Playwright CDP and Google Gemini"
+requires-python = ">=3.10"
+dependencies = [
+    "customtkinter>=5.2.2",
+    "google-genai>=1.0.0",
+    "playwright>=1.49.0",
+    "pydantic>=2.10.0",
+    "python-dotenv>=1.0.1",
+]

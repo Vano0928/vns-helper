@@ -1,0 +1,40 @@
+# Environment & local user data
+.env
+.env.*
+!.env.example
+tests.txt
+*.log
+downloads/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Python cache & build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Playwright & temporary Chrome debug profiles
+playwright-report/
+test-results/
+chrome-debug-profile/
+chrome-profile/
+user-data/
+
+# IDE & OS metadata
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+Desktop.ini
